@@ -1,0 +1,21 @@
+{
+  "settings_version": "0.0.6",
+  "datasets_dir": "C:\\Users\\garci\\Documents\\Proyectos\\fastReID\\datasets",
+  "weights_dir": "weights",
+  "runs_dir": "runs",
+  "uuid": "c5cbf13fb3bfdfa5f1e5d096fb6a4e664cc38a7a0ff3d77ccc1587969839fd45",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "hub": true,
+  "mlflow": true,
+  "neptune": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}

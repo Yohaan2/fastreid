@@ -1,31 +1,49 @@
-from fastapi import APIRouter, Request
-from slowapi import Limiter
-from slowapi.util import get_remote_address
+from typing import Union
+
+import torch
+from fastapi import APIRouter, status
+from fastapi.responses import JSONResponse
 
 from app.api.dependencies import get_fastreid_service
 from app.core.config import settings
 from app.models.schemas import HealthResponse
 
 router = APIRouter()
-limiter = Limiter(key_func=get_remote_address)
 
 
 @router.get(
     "/health",
     response_model=HealthResponse,
     summary="Estado del servicio",
-    description="Comprueba si el servicio está activo y si los modelos están cargados.",
+    description=(
+        "200 si todos los modelos de REQUIRED_MODELS están cargados; "
+        "503 {'status': 'degraded'} si falta alguno. Sin rate limit (lo usan "
+        "el HEALTHCHECK de Docker y Nginx)."
+    ),
     tags=["Observabilidad"],
+    responses={503: {"description": "Algún modelo requerido no está cargado"}},
 )
-@limiter.limit(settings.rate_limit_health)
-async def health(request: Request) -> HealthResponse:
+async def health() -> Union[HealthResponse, JSONResponse]:
     service = get_fastreid_service()
-    import torch
+    required = sorted(settings.required_model_set)
+    missing = [label for label in required if not service.is_loaded(label)]
 
-    return HealthResponse(
-        status="ok",
+    body = HealthResponse(
+        status="degraded" if missing else "ok",
         model_person_loaded=service.person_model_loaded,
         model_vehicle_loaded=service.vehicle_model_loaded,
         gpu_available=torch.cuda.is_available(),
         device=str(service.device),
+    )
+    if not missing:
+        return body
+
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            **body.model_dump(),
+            "inference_backend": service.inference_backend,
+            "required_models": required,
+            "missing_models": missing,
+        },
     )

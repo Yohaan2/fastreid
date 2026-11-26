@@ -1,6 +1,7 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 from functools import lru_cache
+from typing import Literal, Optional
 
 
 class Settings(BaseSettings):
@@ -9,6 +10,9 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         protected_namespaces=(),
+        # El .env también contiene variables de compose/OTEL (FASTREID_REPLICAS,
+        # OTEL_SDK_DISABLED, ...) que no son campos de Settings: ignorarlas.
+        extra="ignore",
     )
 
     # Application
@@ -25,7 +29,26 @@ class Settings(BaseSettings):
     model_onnx_path_vehicle: str = Field(default="weights/vehicle_model.onnx")
     enable_onnx: bool = Field(
         default=True,
-        description="Usar ONNX Runtime en CPU automáticamente si existe o se exporta el archivo .onnx",
+        description="OBSOLETO: el backend se elige con INFERENCE_BACKEND. Se mantiene por compatibilidad del .env",
+    )
+
+    # Carga estricta y backend de inferencia (los embeddings se comparan entre sí
+    # en pgvector: nunca pueden salir de pesos incorrectos ni mezclar backends)
+    strict_models: bool = Field(
+        default=True,
+        description="Abortar el arranque si los pesos faltan, no coinciden con el .yml o el warmup falla",
+    )
+    required_models: str = Field(
+        default="person,vehicle",
+        description="CSV de modelos que se exigen (carga + warmup) al arrancar: person,vehicle",
+    )
+    inference_backend: Literal["onnx", "pytorch"] = Field(
+        default="onnx",
+        description="onnx: solo .onnx con ONNX Runtime CPU | pytorch: solo .pth. Nunca se mezclan",
+    )
+    onnx_auto_export: bool = Field(
+        default=False,
+        description="Exportar .pth→.onnx en runtime si falta el .onnx (en producción usar scripts/export_onnx.py)",
     )
     fastreid_config_person: str = Field(default="configs/msmt17_sbs_R101ibn_person.yml")
     fastreid_config_vehicle: str = Field(default="configs/sbs_R50ibn_vehicle.yml")
@@ -36,12 +59,20 @@ class Settings(BaseSettings):
     # Micro-batching dinámico para alto volumen en CPU (1000 cámaras)
     batch_max_size: int = Field(default=12, description="Tamaño máximo de micro-batch de crops")
     batch_window_ms: int = Field(default=15, description="Ventana de agrupación de crops en milisegundos")
-    cpu_threads: int = Field(default=2, description="Hilos intra-op de CPU por proceso para PyTorch/ONNX")
+    cpu_threads: int = Field(default=4, description="Hilos intra-op de CPU por proceso para PyTorch/ONNX")
 
     # Detección de objetos (YOLO)
+    detection_inference_backend: str = Field(
+        default="cpu",
+        description="Backend de inferencia para el detector YOLO: cpu | axelera-ultralytics",
+    )
     detection_model_path: str = Field(
         default="weights/yolov8n.pt",
-        description="Pesos del detector YOLO. Si no existe, se descarga automáticamente.",
+        description="Pesos del detector YOLO (.pt para CPU/CUDA).",
+    )
+    detection_axelera_model_path: Optional[str] = Field(
+        default=None,
+        description="Directorio del modelo YOLO compilado para chips Axelera (.axm).",
     )
     detection_confidence: float = Field(
         default=0.4, description="Confianza mínima para aceptar una detección"
@@ -66,13 +97,32 @@ class Settings(BaseSettings):
     enable_gpu: bool = Field(default=False, description="Activar inferencia GPU (CUDA)")
     request_timeout: int = Field(default=30, description="Timeout máximo por request en segundos")
 
-    # Rate limiting
+    # Rate limiting (slowapi). Con N réplicas detrás de Nginx el límite es por
+    # réplica y por IP de Nginx, así que en producción se desactiva.
+    rate_limit_enabled: bool = Field(
+        default=False, description="Aplicar los decoradores de slowapi en /embed/*"
+    )
     rate_limit_embed: str = Field(default="6000/minute", description="Rate limit para endpoints /embed/*")
-    rate_limit_health: str = Field(default="240/minute", description="Rate limit para /health")
+    rate_limit_health: str = Field(
+        default="240/minute",
+        description="SIN USO: /health nunca tiene rate limit. Se mantiene por compatibilidad del .env",
+    )
 
     @property
     def max_image_bytes(self) -> int:
         return int(self.max_image_mb * 1024 * 1024)
+
+    @property
+    def required_model_set(self) -> set[str]:
+        """Parsea REQUIRED_MODELS (CSV). Falla si contiene un modelo desconocido."""
+        names = {m.strip().lower() for m in self.required_models.split(",") if m.strip()}
+        unknown = names - {"person", "vehicle"}
+        if unknown:
+            raise ValueError(
+                f"REQUIRED_MODELS contiene modelos desconocidos: {sorted(unknown)} "
+                "(válidos: person, vehicle)"
+            )
+        return names
 
     @property
     def vehicle_class_ids(self) -> set[int]:

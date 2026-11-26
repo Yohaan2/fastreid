@@ -20,10 +20,10 @@ Perceiver -> Detection + ByteTrack -> Crop relevante
 |---|---|
 | Web framework | FastAPI + Uvicorn |
 | Modelo | FastReID (ResNet50-IBN) |
-| Inferencia | PyTorch (CPU/CUDA) |
-| Seguridad | API Key + slowapi rate limiting |
+| Inferencia | ONNX Runtime CPU (producción) o PyTorch — un solo backend, nunca mezclados |
+| Seguridad | API Key + lista blanca de IPs en NGINX (slowapi opcional) |
 | Contenedor | Docker + Docker Compose |
-| Reverse proxy | NGINX (TLS, rate limit, security headers) |
+| Reverse proxy | NGINX (least_conn sobre N réplicas, allowlist, security headers) |
 
 ---
 
@@ -90,6 +90,75 @@ docker compose up --build -d
 ```bash
 curl http://localhost/health
 ```
+
+---
+
+## Producción
+
+Servidor de 64 núcleos sin GPU, red privada. El servicio es **stateless**: se escala con
+`FASTREID_REPLICAS` réplicas de 1 proceso Uvicorn detrás de NGINX (`least_conn`).
+Perceiver llama a `POST /embed/person` y `/embed/vehicle` a través de NGINX en el puerto 80.
+
+Garantías de los embeddings (se comparan entre sí en pgvector):
+
+- `INFERENCE_BACKEND=onnx`: solo se carga el `.onnx`; nunca se cae a PyTorch.
+- `STRICT_MODELS=true`: si falta un modelo de `REQUIRED_MODELS`, el `.yml` no corresponde al `.pth`,
+  el `.onnx` es de otra etiqueta o fue exportado desde un `.pth` distinto al configurado, o el warmup
+  (batch 1 y batch `BATCH_MAX_SIZE`) falla, el contenedor **no arranca** y nunca queda healthy.
+- `/health` responde `503 {"status": "degraded", ...}` si algún modelo requerido no está cargado.
+
+### 1. Copiar los pesos `.pth` al servidor
+
+```bash
+scp person_model.pth vehicle_model.pth usuario@servidor:/opt/fastreid/weights/
+```
+
+Los `.pth` y `.onnx` no se versionan (`.gitignore`). Los configs de `configs/` deben corresponder a
+esos pesos (`FASTREID_CONFIG_PERSON`, `FASTREID_CONFIG_VEHICLE`).
+
+### 2. Construir la imagen y exportar a ONNX (una vez por versión de pesos)
+
+```bash
+cd /opt/fastreid
+cp .env.example .env          # editar API_KEY (y rutas si cambian)
+docker compose build
+
+# En compose /app/weights se monta :ro; para exportar se monta escribible solo en este paso
+for spec in "person configs/msmt17_sbs_R101ibn_person.yml" "vehicle configs/sbs_R50ibn_vehicle.yml"; do
+  set -- $spec
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$PWD/weights:/app/weights" \
+    fastreid-service:latest \
+    python scripts/export_onnx.py --label "$1" --config "$2" \
+      --weights "weights/$1_model.pth" --out "weights/$1_model.onnx" --opset 17
+done
+
+(cd weights && sha256sum -c person_model.onnx.sha256 vehicle_model.onnx.sha256)
+```
+
+`scripts/export_onnx.py` carga el `.pth` en modo estricto, exporta con eje batch dinámico y valida con
+16 entradas aleatorias normalizadas (batch 1 y batch 8) que la similitud coseno PyTorch vs ONNX sea
+`>= 0.999` en todas. Si falla, no publica el `.onnx` y sale con código 1. Si pasa, escribe
+`<out>.sha256` y deja en los metadatos del ONNX la etiqueta y el sha256 del `.pth` de origen, que el
+servicio verifica al arrancar.
+
+### 3. Levantar
+
+```bash
+docker compose up -d                       # FASTREID_REPLICAS réplicas + nginx
+docker compose ps                          # todas las réplicas deben quedar "healthy"
+curl -s http://localhost/health
+docker compose --profile monitoring up -d  # opcional: node-exporter, cadvisor, promtail
+```
+
+NGINX usa `nginx/nginx.prod.conf` (lista blanca: `10.232.102.0/24`, `10.22.13.52`, `127.0.0.1`;
+cualquier otra IP recibe 403). Dimensionamiento por defecto: 8 réplicas x `CPU_THREADS=4`.
+
+### Actualizar pesos
+
+Repetir los pasos 1 y 2 y recrear las réplicas: `docker compose up -d --force-recreate fastreid-service`.
+Si se copia un `.pth` nuevo sin re-exportar, las réplicas se niegan a arrancar (el ONNX no
+corresponde al `.pth`). Los embeddings de pesos distintos **no son comparables**: re-indexar pgvector.
 
 ---
 
@@ -166,7 +235,7 @@ LIMIT 20;
 ## Seguridad
 
 - API Key validada con comparación en tiempo constante (no vulnerable a timing attacks)
-- Rate limiting por IP a nivel NGINX y FastAPI (slowapi)
+- Producción: lista blanca de IPs en NGINX (`nginx/nginx.prod.conf`); rate limiting slowapi solo con `RATE_LIMIT_ENABLED=true`
 - MIME type validado por magic bytes (no por Content-Type del cliente)
 - Tamaño máximo de upload: 5MB
 - Timeout por request: 30s

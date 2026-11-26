@@ -1,10 +1,9 @@
 from fastapi import APIRouter, Depends, Request, UploadFile, File, HTTPException, status
-from slowapi import Limiter
-from slowapi.util import get_remote_address
 
 from app.api.dependencies import get_fastreid_service, RequireAPIKey
 from app.core.config import settings
 from app.core.logger import get_logger
+from app.core.rate_limit import rate_limit
 from app.models.schemas import (
     EmbeddingResponse,
     BoundingBox,
@@ -16,7 +15,6 @@ from app.utils.image import bytes_to_pil
 from app.utils.validation import validate_upload_image
 
 router = APIRouter()
-limiter = Limiter(key_func=get_remote_address)
 logger = get_logger(__name__)
 
 
@@ -48,7 +46,7 @@ def _to_detection_schema(item: DetectedEmbedding) -> DetectionEmbedding:
     tags=["Embeddings"],
     dependencies=[RequireAPIKey],
 )
-@limiter.limit(settings.rate_limit_embed)
+@rate_limit(settings.rate_limit_embed)
 async def embed_person(
     request: Request,
     image: UploadFile = File(..., description="Imagen recortada de la persona (JPEG/PNG/WebP, máx 5MB)"),
@@ -107,7 +105,7 @@ async def embed_person(
     tags=["Embeddings"],
     dependencies=[RequireAPIKey],
 )
-@limiter.limit(settings.rate_limit_embed)
+@rate_limit(settings.rate_limit_embed)
 async def embed_vehicle(
     request: Request,
     image: UploadFile = File(..., description="Imagen recortada del vehículo (JPEG/PNG/WebP, máx 5MB)"),
@@ -167,7 +165,7 @@ async def embed_vehicle(
     tags=["Embeddings"],
     dependencies=[RequireAPIKey],
 )
-@limiter.limit(settings.rate_limit_embed)
+@rate_limit(settings.rate_limit_embed)
 async def embed_person_full(
     request: Request,
     image: UploadFile = File(..., description="Imagen completa a analizar (JPEG/PNG/WebP, máx 5MB)"),
@@ -226,7 +224,7 @@ async def embed_person_full(
     tags=["Embeddings"],
     dependencies=[RequireAPIKey],
 )
-@limiter.limit(settings.rate_limit_embed)
+@rate_limit(settings.rate_limit_embed)
 async def embed_vehicle_full(
     request: Request,
     image: UploadFile = File(..., description="Imagen completa a analizar (JPEG/PNG/WebP, máx 5MB)"),
@@ -285,7 +283,7 @@ async def embed_vehicle_full(
     tags=["Embeddings"],
     dependencies=[RequireAPIKey],
 )
-@limiter.limit(settings.rate_limit_embed)
+@rate_limit(settings.rate_limit_embed)
 async def embed_query(
     request: Request,
     image: UploadFile = File(..., description="Imagen de consulta (escena completa o crop, máx 5MB)"),

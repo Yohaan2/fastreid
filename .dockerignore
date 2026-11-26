@@ -1,0 +1,13 @@
+# El Dockerfile solo copia requirements.txt, app/, configs/ y scripts/.
+# Excluir pesos (se montan como volumen :ro), secretos y artefactos locales
+# para no enviar >1 GB de contexto en cada build.
+.git
+.env
+weights/
+logs/
+Ultralytics/
+tests/
+nginx/
+**/__pycache__
+**/*.pyc
+*.md

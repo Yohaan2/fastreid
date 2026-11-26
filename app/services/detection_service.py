@@ -15,6 +15,12 @@ from PIL import Image, ImageOps
 
 from app.core.config import settings
 from app.core.logger import get_logger
+from app.services.inference_backends import (
+    BackendConfig,
+    LoadedModel,
+    create_backend,
+    resolve_backend_config,
+)
 
 logger = get_logger(__name__)
 
@@ -46,7 +52,7 @@ class DetectionService:
     _instance: Optional["DetectionService"] = None
 
     def __init__(self) -> None:
-        self._model = None
+        self._model: Optional[LoadedModel] = None
 
     @classmethod
     def get_instance(cls) -> "DetectionService":
@@ -56,8 +62,38 @@ class DetectionService:
                     cls._instance = cls()
         return cls._instance
 
+    def _resolve_config(self) -> BackendConfig:
+        provider = (
+            os.getenv("DETECTION_INFERENCE_BACKEND")
+            or os.getenv("YOLO_V8_INFERENCE_BACKEND")
+            or settings.detection_inference_backend
+        )
+        axelera_path = (
+            os.getenv("DETECTION_AXELERA_MODEL_PATH")
+            or os.getenv("YOLO_V8_AXELERA_MODEL_PATH")
+            or settings.detection_axelera_model_path
+        )
+        device = "cuda" if settings.enable_gpu else "cpu"
+        return resolve_backend_config(
+            model_id="yolo-v8",
+            default_model_path=settings.detection_model_path,
+            provider=provider,
+            axelera_model_path=axelera_path,
+            device=device,
+        )
+
     @property
-    def model(self):
+    def provider(self) -> str:
+        """Retorna el backend de inferencia activo ('cpu' o 'axelera-ultralytics')."""
+        if self._model is not None:
+            return self._model.provider
+        try:
+            return self._resolve_config().provider
+        except ValueError:
+            return settings.detection_inference_backend
+
+    @property
+    def model(self) -> Optional[LoadedModel]:
         """Carga perezosa del modelo YOLO la primera vez que se solicita."""
         if self._model is None:
             with _lock:
@@ -70,44 +106,76 @@ class DetectionService:
         """Indica si el modelo de detección está cargado en memoria o si los pesos existen en el disco."""
         if self._model is not None:
             return True
-        return os.path.exists(settings.detection_model_path)
+        try:
+            config = self._resolve_config()
+        except ValueError:
+            return False
+        if config.provider == "axelera-ultralytics":
+            return config.model_path.is_dir() and any(config.model_path.glob("*.axm"))
+        return config.model_path.is_file()
 
     def _load_model(self) -> None:
-        """Carga el detector YOLO de forma estrictamente local y manual."""
+        """Carga el detector YOLO mediante el backend configurado (CPU/GPU o Axelera AIPU)."""
         if "YOLO_CONFIG_DIR" not in os.environ:
             os.environ["YOLO_CONFIG_DIR"] = "/tmp"
 
-        weights = settings.detection_model_path
+        try:
+            config = self._resolve_config()
+        except ValueError as exc:
+            logger.error("detection_backend_config_error", error=str(exc))
+            self._model = None
+            return
 
-        if not os.path.exists(weights):
+        if config.provider == "axelera-ultralytics":
+            if not config.model_path.is_dir() or not any(config.model_path.glob("*.axm")):
+                logger.error(
+                    "detection_weights_missing",
+                    provider=config.provider,
+                    weights_path=str(config.model_path),
+                    hint=(
+                        f"No se encontró el directorio del modelo Axelera (.axm) en: {config.model_path}. "
+                        f"Expórtalo con: python scripts/export_axelera_model.py {settings.detection_model_path}"
+                    ),
+                )
+                self._model = None
+                return
+        elif not config.model_path.is_file():
             logger.error(
                 "detection_weights_missing",
-                weights_path=weights,
+                provider=config.provider,
+                weights_path=str(config.model_path),
                 hint=(
                     f"Falta el archivo de pesos local. Por favor colócalo manualmente "
-                    f"en la ruta: {os.path.abspath(weights)}"
-                )
+                    f"en la ruta: {config.model_path}"
+                ),
             )
             self._model = None
             return
 
         try:
-            from ultralytics import YOLO
+            logger.info(
+                "lazy_loading_yolo_started",
+                provider=config.provider,
+                weights=str(config.model_path),
+            )
+            backend = create_backend(config)
+            self._model = backend.load(config)
+            logger.info(
+                "detection_model_loaded",
+                provider=config.provider,
+                weights=str(config.model_path),
+            )
 
-            logger.info("lazy_loading_yolo_started", weights=weights)
-            model = YOLO(weights)
-            model.to("cuda" if settings.enable_gpu else "cpu")
-            self._model = model
-            logger.info("detection_model_loaded", weights=weights)
-
-        except ImportError:
+        except ImportError as exc:
             logger.warning(
-                "ultralytics_not_installed",
-                hint="Instalar detector: pip install ultralytics",
+                "ultralytics_or_axelera_not_installed",
+                provider=config.provider,
+                error=str(exc),
+                hint="Instalar detector: pip install ultralytics (y requirements.axelera.txt para Axelera)",
             )
             self._model = None
         except Exception as exc:
-            logger.error("yolo_load_error", error=str(exc))
+            logger.error("yolo_load_error", provider=config.provider, error=str(exc))
             self._model = None
 
     # ------------------------------------------------------------------
@@ -194,13 +262,14 @@ class DetectionService:
 
         rgb = image.convert("RGB") if image.mode != "RGB" else image
         effective_conf = settings.detection_confidence if conf is None else conf
+        effective_imgsz = 640 if yolo_model.provider == "axelera-ultralytics" else imgsz
 
         results = yolo_model.predict(
             source=rgb,
             conf=effective_conf,
             iou=settings.detection_iou,
             classes=list(allowed_classes),
-            imgsz=imgsz,
+            imgsz=effective_imgsz,
             verbose=False,
         )
 

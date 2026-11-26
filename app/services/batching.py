@@ -91,12 +91,23 @@ class BatchProcessor:
 
     async def _delayed_flush(self, object_type: ObjectType) -> None:
         await asyncio.sleep(self.window_sec)
-        await self._flush(object_type)
+        await self._flush(object_type, from_timer=True)
 
-    async def _flush(self, object_type: ObjectType) -> None:
+    async def _flush(self, object_type: ObjectType, from_timer: bool = False) -> None:
         async with self._locks[object_type]:
+            # El temporizador deja de estar "pendiente" en cuanto toma su batch:
+            # las solicitudes que lleguen mientras corre la inferencia deben
+            # programar su propio flush (si no, quedaban varadas en la cola
+            # hasta que llegara otra solicitud).
+            if from_timer:
+                self._FlushTasks[object_type] = None
             batch = self._queues[object_type][: self.max_batch_size]
             self._queues[object_type] = self._queues[object_type][self.max_batch_size :]
+            pending = self._FlushTasks[object_type]
+            if self._queues[object_type] and (pending is None or pending.done()):
+                self._FlushTasks[object_type] = asyncio.get_running_loop().create_task(
+                    self._delayed_flush(object_type)
+                )
 
         if not batch:
             return

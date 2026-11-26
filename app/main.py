@@ -3,13 +3,13 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 from app.api.routes import embed, health
 from app.core.config import settings
 from app.core.logger import get_logger, setup_logging
+from app.core.rate_limit import limiter
 from app.core.tracing import configure_tracing, shutdown_tracing
 from app.services.detection_service import DetectionService
 from app.services.fastreid_service import FastReIDService
@@ -22,19 +22,28 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     Lifespan handler:
-    - Startup: carga modelos UNA SOLA VEZ en el singleton FastReIDService.
-    - Shutdown: libera recursos GPU si aplica.
+    - Startup: carga modelos UNA SOLA VEZ en el singleton FastReIDService y
+      ejecuta el warmup. Con STRICT_MODELS=true un fallo aborta el arranque
+      (uvicorn sale y el contenedor nunca queda healthy).
+    - Shutdown: cierra el tracing si estaba activo.
     """
     logger.info("service_startup", env=settings.app_env)
     reid_service = FastReIDService.get_instance()
-    reid_service.warmup()
-    DetectionService.get_instance()
+    try:
+        reid_service.warmup()
+    except Exception as exc:
+        logger.critical("startup_aborted", error_type=type(exc).__name__, error=str(exc))
+        raise
+    detector = DetectionService.get_instance()
     logger.info(
         "service_ready",
         person_model=reid_service.person_model_loaded,
         vehicle_model=reid_service.vehicle_model_loaded,
-        detector=DetectionService.get_instance().model_loaded,
+        detector=detector.model_loaded,
+        detector_backend=detector.provider,
         device=str(reid_service.device),
+        inference_backend=reid_service.inference_backend,
+        rate_limit_enabled=settings.rate_limit_enabled,
     )
 
     try:
@@ -43,8 +52,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.info("service_shutdown")
         shutdown_tracing(app, tracer_provider)
 
-
-limiter = Limiter(key_func=get_remote_address)
 
 app = FastAPI(
     title="FastReID Embedding Service",
@@ -61,7 +68,7 @@ app = FastAPI(
 
 tracer_provider = configure_tracing(app)
 
-# Rate limiting global
+# Rate limiting (solo activo con RATE_LIMIT_ENABLED=true)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 

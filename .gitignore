@@ -1,5 +1,9 @@
 .env
 weights/
+# Pesos y modelos exportados: nunca al repo (se copian por scp al servidor)
+weights/*.pth
+weights/*.onnx
+weights/*.pt
 logs/
 nginx/certs/
 __pycache__/

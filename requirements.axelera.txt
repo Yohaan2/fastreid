@@ -1,0 +1,3 @@
+-r requirements.txt
+numpy==2.2.6
+axelera-rt==1.8.0

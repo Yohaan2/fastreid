@@ -1,20 +1,23 @@
 """
-Singleton de inferencia FastReID con soporte para aceleración ONNX Runtime en CPU
+Singleton de inferencia FastReID con backend único (ONNX Runtime CPU o PyTorch)
 y micro-batching dinámico.
 
 Responsabilidades:
-- Cargar modelos UNA SOLA VEZ al inicio del servicio (o bajo demanda).
-- Soportar ONNX Runtime en CPU cuando el archivo `.onnx` esté disponible.
+- Cargar modelos UNA SOLA VEZ al inicio del servicio (o bajo demanda si no son requeridos).
+- Usar exactamente UN backend (`INFERENCE_BACKEND=onnx|pytorch`): nunca se cae de
+  uno a otro en silencio, para que todos los embeddings de pgvector sean comparables.
+- Con `STRICT_MODELS=true`, abortar el arranque si los pesos faltan, no corresponden
+  al .yml o el warmup falla (el contenedor no llega a healthy).
 - Exponer métodos de inferencia individual, micro-batch y detección completa (persona + vehículo).
 - Normalizar embeddings L2.
 - Retornar el vector como list[float] + tiempo de procesamiento.
 
 NO conoce: cámaras, eventos, usuarios, zonas, base de datos.
 """
-import gc
 import os
 import time
 import threading
+import uuid
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
@@ -27,6 +30,18 @@ from app.core.config import settings
 from app.core.logger import get_logger
 from app.services.batching import BatchProcessor
 from app.services.detection_service import Detection, DetectionService
+from app.services.fastreid_loader import (
+    PARITY_MIN_COSINE,
+    ModelLoadError,
+    check_parity,
+    create_onnx_session,
+    export_fastreid_onnx,
+    load_fastreid_model,
+    random_normalized_inputs,
+    sha256_file,
+    verify_onnx_session,
+    write_sha256_sidecar,
+)
 from app.services.preprocessing import (
     PERSON_HEIGHT,
     PERSON_TRANSFORM,
@@ -41,35 +56,38 @@ logger = get_logger(__name__)
 
 _lock = threading.Lock()
 
+ModelLabel = Literal["person", "vehicle"]
+MODEL_LABELS: tuple[ModelLabel, ...] = ("person", "vehicle")
 
-class _FastReIDOnnxExportWrapper(torch.nn.Module):
-    """
-    Envuelve el modelo FastReID para que durante `torch.onnx.export` reciba un tensor
-    `(N, 3, H, W)` ya normalizado (ImageNet mean/std) y retorne directamente el tensor
-    de features `(N, 2048)` sin requerir un diccionario `{"images": ...}` ni deshacer
-    la normalización dos veces dentro de `Baseline.preprocess_image`.
-    """
 
-    def __init__(self, base_model: torch.nn.Module) -> None:
-        super().__init__()
-        self.base_model = base_model
-        # FastReID Baseline resta pixel_mean y divide por pixel_std internamente.
-        # Como `PERSON_TRANSFORM`/`VEHICLE_TRANSFORM` ya entrega el tensor normalizado
-        # con ImageNet stats, reconstruimos la escala [0..255] esperada por Baseline
-        # o llamamos directamente a backbone + heads si están expuestos.
-        self._has_backbone_heads = hasattr(base_model, "backbone") and hasattr(
-            base_model, "heads"
+@dataclass(frozen=True)
+class _ModelSpec:
+    label: ModelLabel
+    config_path: str
+    weights_path: str
+    onnx_path: str
+    height: int
+    width: int
+
+
+def _model_spec(label: ModelLabel) -> _ModelSpec:
+    if label == "person":
+        return _ModelSpec(
+            label="person",
+            config_path=settings.fastreid_config_person,
+            weights_path=settings.model_path_person,
+            onnx_path=settings.model_onnx_path_person,
+            height=PERSON_HEIGHT,
+            width=PERSON_WIDTH,
         )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._has_backbone_heads:
-            feats = self.base_model.backbone(x)
-            out = self.base_model.heads(feats)
-        else:
-            out = self.base_model(x)
-        if isinstance(out, dict):
-            return out["features"]
-        return out
+    return _ModelSpec(
+        label="vehicle",
+        config_path=settings.fastreid_config_vehicle,
+        weights_path=settings.model_path_vehicle,
+        onnx_path=settings.model_onnx_path_vehicle,
+        height=VEHICLE_HEIGHT,
+        width=VEHICLE_WIDTH,
+    )
 
 
 @dataclass
@@ -89,11 +107,12 @@ class FastReIDService:
     _instance: Optional["FastReIDService"] = None
 
     def __init__(self) -> None:
+        self._backend: Literal["onnx", "pytorch"] = settings.inference_backend
         self._device = self._resolve_device()
 
-        # Optimizar hilos de PyTorch en CPU según configuración (evitar contención excesiva)
+        # Hilos intra-op por proceso (1 proceso por réplica, N réplicas por host)
+        threads = max(1, settings.cpu_threads)
         if self._device.type == "cpu":
-            threads = max(1, settings.cpu_threads)
             torch.set_num_threads(threads)
             try:
                 torch.set_num_interop_threads(1)
@@ -101,12 +120,19 @@ class FastReIDService:
                 pass
             logger.info("pytorch_threads_optimized", num_threads=threads, num_interop_threads=1)
 
-        self._person_model: Optional[torch.nn.Module] = None
-        self._vehicle_model: Optional[torch.nn.Module] = None
-        self._person_onnx_session: Optional[Any] = None
-        self._vehicle_onnx_session: Optional[Any] = None
-        self._person_load_attempted: bool = False
-        self._vehicle_load_attempted: bool = False
+        self._models: dict[str, Optional[torch.nn.Module]] = {label: None for label in MODEL_LABELS}
+        self._onnx_sessions: dict[str, Optional[Any]] = {label: None for label in MODEL_LABELS}
+        self._load_attempted: dict[str, bool] = {label: False for label in MODEL_LABELS}
+        self._load_errors: dict[str, str] = {}
+
+        logger.info(
+            "inference_backend_selected",
+            backend=self._backend,
+            strict_models=settings.strict_models,
+            required_models=sorted(settings.required_model_set),
+            onnx_auto_export=settings.onnx_auto_export,
+            cpu_threads=threads,
+        )
 
         self._batch_processor = BatchProcessor(
             batch_infer_fn=self._run_batch_inference_by_type,
@@ -131,6 +157,12 @@ class FastReIDService:
     # ------------------------------------------------------------------
 
     def _resolve_device(self) -> torch.device:
+        if self._backend == "onnx":
+            # ONNX Runtime usa siempre CPUExecutionProvider
+            if settings.enable_gpu:
+                logger.warning("gpu_ignored_with_onnx_backend", backend="onnx")
+            logger.info("device_selected", device="cpu", backend="onnx")
+            return torch.device("cpu")
         if settings.enable_gpu and torch.cuda.is_available():
             device = torch.device("cuda")
             logger.info("device_selected", device="cuda", gpu_name=torch.cuda.get_device_name(0))
@@ -146,171 +178,50 @@ class FastReIDService:
     def device(self) -> torch.device:
         return self._device
 
+    @property
+    def inference_backend(self) -> str:
+        return self._backend
+
     # ------------------------------------------------------------------
-    # Lazy Loading + Auto-Exportación a ONNX Runtime
+    # Carga de modelos (un único backend, sin fallback)
     # ------------------------------------------------------------------
 
-    def _resolve_writable_onnx_path(self, preferred_path: str, label: str) -> str:
+    def _ensure_loaded(self, label: ModelLabel) -> None:
         """
-        Retorna `preferred_path` si existe o su directorio es escribible;
-        de lo contrario usa `/tmp/{label}_model.onnx` (útil si `/app/weights` está montado `:ro`).
+        Carga el modelo `label` con el backend configurado, una sola vez.
+        Con STRICT_MODELS=true propaga `ModelLoadError`; si no, deja el modelo
+        como no disponible (los endpoints responden 503).
         """
-        if os.path.exists(preferred_path):
-            return preferred_path
-        fallback_tmp = os.path.join("/tmp", f"{label}_model.onnx")
-        if os.path.exists(fallback_tmp):
-            return fallback_tmp
-        parent_dir = os.path.dirname(os.path.abspath(preferred_path)) or "."
-        if os.path.isdir(parent_dir) and os.access(parent_dir, os.W_OK):
-            return preferred_path
-        return fallback_tmp
-
-    def _export_pytorch_to_onnx(
-        self,
-        pt_model: torch.nn.Module,
-        onnx_path: str,
-        height: int,
-        width: int,
-        label: str,
-    ) -> Optional[str]:
-        """
-        Exporta automáticamente el modelo PyTorch `.pth` a `.onnx` la primera vez
-        que arranca el servicio en CPU, con eje `batch_size` dinámico.
-        """
-        target_path = self._resolve_writable_onnx_path(onnx_path, label)
-        try:
-            import onnx  # noqa: F401
-
-            logger.info(
-                "onnx_auto_export_started",
-                label=label,
-                target_path=target_path,
-                input_shape=f"Nx3x{height}x{width}",
-            )
-            wrapper = _FastReIDOnnxExportWrapper(pt_model).eval().to("cpu")
-            dummy_input = torch.randn(1, 3, height, width, dtype=torch.float32, device="cpu")
-            tmp_target = f"{target_path}.tmp.{os.getpid()}"
-
-            with torch.no_grad():
-                torch.onnx.export(
-                    wrapper,
-                    dummy_input,
-                    tmp_target,
-                    export_params=True,
-                    opset_version=17,
-                    do_constant_folding=True,
-                    input_names=["input"],
-                    output_names=["features"],
-                    dynamic_axes={
-                        "input": {0: "batch_size"},
-                        "features": {0: "batch_size"},
-                    },
-                )
-
-            os.replace(tmp_target, target_path)
-            logger.info("onnx_auto_export_completed", label=label, onnx_path=target_path)
-            return target_path
-        except Exception as exc:
+        if self._load_attempted[label]:
+            return
+        with _lock:
+            if self._load_attempted[label]:
+                return
+            spec = _model_spec(label)
             try:
-                tmp_target = f"{target_path}.tmp.{os.getpid()}"
-                if os.path.exists(tmp_target):
-                    os.remove(tmp_target)
-            except OSError:
-                pass
-            logger.warning(
-                "onnx_auto_export_failed_using_pytorch",
-                label=label,
-                error=str(exc),
-            )
-            return None
-
-    def _try_load_onnx_session(self, onnx_path: str, label: str) -> Optional[Any]:
-        if not settings.enable_onnx or self._device.type != "cpu":
-            return None
-        resolved_path = self._resolve_writable_onnx_path(onnx_path, label)
-        if not os.path.exists(resolved_path):
-            return None
-        try:
-            import onnxruntime as ort
-
-            sess_options = ort.SessionOptions()
-            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess_options.intra_op_num_threads = max(1, settings.cpu_threads)
-            sess_options.inter_op_num_threads = 1
-            session = ort.InferenceSession(
-                resolved_path,
-                sess_options=sess_options,
-                providers=["CPUExecutionProvider"],
-            )
-            logger.info("onnx_model_loaded", label=label, onnx_path=resolved_path)
-            return session
-        except Exception as exc:
-            logger.warning("onnx_load_failed_fallback_pytorch", label=label, error=str(exc))
-            return None
-
-    def _ensure_person_loaded(self) -> None:
-        if self._person_load_attempted:
-            return
-        with _lock:
-            if self._person_load_attempted:
-                return
-            self._person_onnx_session = self._try_load_onnx_session(
-                settings.model_onnx_path_person, "person"
-            )
-            if self._person_onnx_session is None:
-                logger.info("lazy_loading_model_started", label="person")
-                self._person_model = self._load_single_model(
-                    config_path=settings.fastreid_config_person,
-                    weights_path=settings.model_path_person,
-                    label="person",
+                if self._backend == "onnx":
+                    self._onnx_sessions[label] = self._load_onnx_session(spec)
+                else:
+                    self._models[label] = self._load_single_model(
+                        config_path=spec.config_path,
+                        weights_path=spec.weights_path,
+                        label=label,
+                    )
+            except Exception as exc:
+                self._load_errors[label] = str(exc)
+                if settings.strict_models:
+                    logger.error("model_load_failed", label=label, backend=self._backend, error=str(exc))
+                    if isinstance(exc, ModelLoadError):
+                        raise
+                    raise ModelLoadError(f"[{label}] {exc}") from exc
+                logger.error(
+                    "model_unavailable_non_strict",
+                    label=label,
+                    backend=self._backend,
+                    error=str(exc),
                 )
-            self._person_load_attempted = True
-
-    def _ensure_vehicle_loaded(self) -> None:
-        if self._vehicle_load_attempted:
-            return
-        with _lock:
-            if self._vehicle_load_attempted:
-                return
-            self._vehicle_onnx_session = self._try_load_onnx_session(
-                settings.model_onnx_path_vehicle, "vehicle"
-            )
-            if self._vehicle_onnx_session is None:
-                logger.info("lazy_loading_model_started", label="vehicle")
-                self._vehicle_model = self._load_single_model(
-                    config_path=settings.fastreid_config_vehicle,
-                    weights_path=settings.model_path_vehicle,
-                    label="vehicle",
-                )
-            self._vehicle_load_attempted = True
-
-    @property
-    def person_onnx_session(self) -> Optional[Any]:
-        self._ensure_person_loaded()
-        return self._person_onnx_session
-
-    @property
-    def vehicle_onnx_session(self) -> Optional[Any]:
-        self._ensure_vehicle_loaded()
-        return self._vehicle_onnx_session
-
-    @property
-    def person_model(self) -> Optional[torch.nn.Module]:
-        self._ensure_person_loaded()
-        return self._person_model
-
-    @property
-    def vehicle_model(self) -> Optional[torch.nn.Module]:
-        self._ensure_vehicle_loaded()
-        return self._vehicle_model
-
-    def warmup(self) -> None:
-        """
-        Pre-carga (y auto-exporta a ONNX si corresponde) los modelos de persona y vehículo
-        en el startup de la aplicación para evitar latencia en la primera petición.
-        """
-        self._ensure_person_loaded()
-        self._ensure_vehicle_loaded()
+            finally:
+                self._load_attempted[label] = True
 
     def _load_single_model(
         self,
@@ -319,107 +230,219 @@ class FastReIDService:
         label: str,
     ) -> Optional[torch.nn.Module]:
         """
-        Intenta cargar un modelo FastReID.
-        Si los pesos no existen, registra warning y retorna None (el servicio
-        seguirá levantando, pero ese endpoint devolverá 503).
+        Carga un modelo FastReID desde .yml + .pth (ver `load_fastreid_model`).
+
+        - STRICT_MODELS=true: si faltan los pesos, el .yml no corresponde al .pth
+          o hay missing/unexpected keys (salvo el clasificador) → `ModelLoadError`.
+        - STRICT_MODELS=false: registra el error y retorna None (endpoint → 503).
         """
-        if not os.path.exists(weights_path):
-            logger.warning(
-                "model_weights_not_found",
-                label=label,
-                weights_path=weights_path,
-            )
-            return None
-
         try:
-            from fastreid.config import get_cfg
-            from fastreid.modeling.meta_arch import build_model
-            from fastreid.utils.checkpoint import Checkpointer
-
-            cfg = get_cfg()
-            cfg.merge_from_file(config_path)
-            cfg.MODEL.WEIGHTS = weights_path
-            cfg.MODEL.BACKBONE.PRETRAIN = False
-            cfg.MODEL.DEVICE = str(self._device)
-            cfg.CUDNN_BENCHMARK = False
-            cfg.freeze()
-
-            model = build_model(cfg)
-
-            # Compatibilidad entre checkpoints FastReID v0.1 (`heads.bnneck.*`)
-            # y FastReID master (`heads.bottleneck.0.*`), liberando el optimizer del checkpoint
-            ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
-            if isinstance(ckpt, dict) and "model" in ckpt:
-                state_dict = ckpt.pop("model")
-                ckpt.clear()
-            else:
-                state_dict = ckpt
-            del ckpt
-
-            model_keys = set(model.state_dict().keys())
-
-            if isinstance(state_dict, dict):
-                remapped = False
-                for old_suffix in ("weight", "bias", "running_mean", "running_var", "num_batches_tracked"):
-                    old_key = f"heads.bnneck.{old_suffix}"
-                    new_key = f"heads.bottleneck.0.{old_suffix}"
-                    if old_key in state_dict and new_key in model_keys and new_key not in state_dict:
-                        state_dict[new_key] = state_dict.pop(old_key)
-                        remapped = True
-                if remapped:
-                    logger.info("checkpoint_bnneck_remapped", label=label)
-                incompatible = model.load_state_dict(state_dict, strict=False)
-                missing = [
-                    k for k in incompatible.missing_keys if not k.endswith("heads.weight")
-                ]
-                if missing:
-                    logger.warning("checkpoint_missing_keys", label=label, missing=missing)
-                state_dict.clear()
-                del state_dict
-            else:
-                Checkpointer(model).load(weights_path)
-
-            gc.collect()
-            model.eval()
-            model.to(self._device)
-
-            logger.info("model_loaded", label=label, config=config_path, device=str(self._device))
-            return model
-
-        except ImportError:
-            logger.warning(
-                "fastreid_not_installed",
+            model, _info = load_fastreid_model(
+                config_path=config_path,
+                weights_path=weights_path,
                 label=label,
-                hint="Instalar FastReID: pip install -e /opt/fast-reid",
+                device=self._device,
+                strict=settings.strict_models,
             )
-            return None
-        except Exception as exc:
+            return model
+        except ModelLoadError as exc:
+            if settings.strict_models:
+                raise
             logger.error("model_load_error", label=label, error=str(exc))
             return None
+
+    def _load_onnx_session(self, spec: _ModelSpec) -> Any:
+        """
+        Carga SOLO el .onnx. Si no existe:
+        - ONNX_AUTO_EXPORT=true: exporta desde el .pth (carga estricta + paridad).
+        - si no: `ModelLoadError` (nunca se usa PyTorch como sustituto).
+        """
+        onnx_path = spec.onnx_path
+        if not os.path.isfile(onnx_path):
+            tmp_fallback = os.path.join("/tmp", f"{spec.label}_model.onnx")
+            if settings.onnx_auto_export and os.path.isfile(tmp_fallback):
+                onnx_path = tmp_fallback
+            elif settings.onnx_auto_export:
+                onnx_path = self._auto_export_onnx(spec)
+            else:
+                raise ModelLoadError(
+                    f"[{spec.label}] no existe {spec.onnx_path} e INFERENCE_BACKEND=onnx. "
+                    f"Exportarlo con: python scripts/export_onnx.py --label {spec.label} "
+                    f"--config {spec.config_path} --weights {spec.weights_path} --out {spec.onnx_path}"
+                )
+
+        session = create_onnx_session(onnx_path, settings.cpu_threads)
+        verify_onnx_session(
+            session,
+            onnx_path=onnx_path,
+            label=spec.label,
+            height=spec.height,
+            width=spec.width,
+            weights_path=spec.weights_path,
+            strict=settings.strict_models,
+        )
+        return session
+
+    def _auto_export_onnx(self, spec: _ModelSpec) -> str:
+        """
+        Exportación en runtime (solo con ONNX_AUTO_EXPORT=true; pensada para
+        desarrollo con una réplica). Misma validación que scripts/export_onnx.py.
+        Si /app/weights es de solo lectura, exporta a /tmp.
+        """
+        parent = os.path.dirname(os.path.abspath(spec.onnx_path)) or "."
+        target = (
+            spec.onnx_path
+            if os.path.isdir(parent) and os.access(parent, os.W_OK)
+            else os.path.join("/tmp", f"{spec.label}_model.onnx")
+        )
+        tmp_target = f"{target}.tmp.{uuid.uuid4().hex}"
+        logger.info("onnx_auto_export_started", label=spec.label, target_path=target)
+
+        model, info = load_fastreid_model(
+            config_path=spec.config_path,
+            weights_path=spec.weights_path,
+            label=spec.label,
+            device="cpu",
+            strict=settings.strict_models,
+        )
+        try:
+            export_fastreid_onnx(model, tmp_target, spec.height, spec.width, info)
+            session = create_onnx_session(tmp_target, settings.cpu_threads)
+            inputs = random_normalized_inputs(16, spec.height, spec.width)
+            reports = check_parity(model, session, inputs, batch_sizes=(1, 8))
+            worst = min(r.min_cosine for r in reports)
+            if worst < PARITY_MIN_COSINE:
+                raise ModelLoadError(
+                    f"[{spec.label}] paridad PyTorch/ONNX insuficiente: "
+                    f"min coseno {worst:.6f} < {PARITY_MIN_COSINE}"
+                )
+            del session
+            os.replace(tmp_target, target)
+            write_sha256_sidecar(target, sha256_file(target))
+            logger.info("onnx_auto_export_completed", label=spec.label, onnx_path=target, min_cosine=worst)
+            return target
+        finally:
+            if os.path.exists(tmp_target):
+                try:
+                    os.remove(tmp_target)
+                except OSError:
+                    pass
+            del model
+
+    def is_loaded(self, label: ModelLabel) -> bool:
+        """True solo si el modelo está realmente en memoria con el backend activo."""
+        if self._backend == "onnx":
+            return self._onnx_sessions[label] is not None
+        return self._models[label] is not None
+
+    def load_error(self, label: ModelLabel) -> Optional[str]:
+        return self._load_errors.get(label)
+
+    @property
+    def person_onnx_session(self) -> Optional[Any]:
+        self._ensure_loaded("person")
+        return self._onnx_sessions["person"]
+
+    @property
+    def vehicle_onnx_session(self) -> Optional[Any]:
+        self._ensure_loaded("vehicle")
+        return self._onnx_sessions["vehicle"]
+
+    @property
+    def person_model(self) -> Optional[torch.nn.Module]:
+        self._ensure_loaded("person")
+        return self._models["person"]
+
+    @property
+    def vehicle_model(self) -> Optional[torch.nn.Module]:
+        self._ensure_loaded("vehicle")
+        return self._models["vehicle"]
+
+    def warmup(self) -> None:
+        """
+        Carga los modelos de REQUIRED_MODELS y ejecuta un forward con batch 1 y
+        batch=BATCH_MAX_SIZE para validar backend, forma y valores del embedding.
+        Con STRICT_MODELS=true cualquier fallo se propaga: el lifespan aborta y
+        el contenedor nunca queda healthy. Los modelos no requeridos se cargan
+        bajo demanda.
+        """
+        required = sorted(settings.required_model_set)
+        logger.info(
+            "warmup_started",
+            backend=self._backend,
+            required_models=required,
+            strict_models=settings.strict_models,
+        )
+        for label in required:
+            try:
+                self._ensure_loaded(label)
+                if not self.is_loaded(label):
+                    raise ModelLoadError(
+                        f"[{label}] modelo no cargado: {self._load_errors.get(label, 'desconocido')}"
+                    )
+                spec = _model_spec(label)
+                for batch_size in sorted({1, max(1, settings.batch_max_size)}):
+                    inputs = random_normalized_inputs(batch_size, spec.height, spec.width)
+                    t0 = time.perf_counter()
+                    features = self._forward_batch_tensor(
+                        batch_tensor=inputs,
+                        model=self._models[label],
+                        onnx_session=self._onnx_sessions[label],
+                        label=label,
+                    )
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    expected = (batch_size, settings.embedding_dimension)
+                    if tuple(features.shape) != expected:
+                        raise ModelLoadError(
+                            f"[{label}] warmup: salida {tuple(features.shape)} != {expected} "
+                            "(revisar EMBEDDING_DIMENSION / modelo)"
+                        )
+                    if not bool(torch.isfinite(features).all()):
+                        raise ModelLoadError(f"[{label}] warmup: embedding con NaN/Inf")
+                    logger.info(
+                        "warmup_forward_ok",
+                        label=label,
+                        backend=self._backend,
+                        batch_size=batch_size,
+                        elapsed_ms=elapsed_ms,
+                    )
+            except Exception as exc:
+                self._load_errors.setdefault(label, str(exc))
+                if settings.strict_models:
+                    logger.error("warmup_failed", label=label, backend=self._backend, error=str(exc))
+                    raise
+                # Sin modo estricto: el modelo queda fuera de servicio (503), nunca a medias
+                self._models[label] = None
+                self._onnx_sessions[label] = None
+                logger.error(
+                    "warmup_failed_non_strict", label=label, backend=self._backend, error=str(exc)
+                )
+        logger.info("warmup_completed", backend=self._backend, required_models=required)
 
     # ------------------------------------------------------------------
     # Estado del servicio
     # ------------------------------------------------------------------
 
+    def _model_available(self, label: ModelLabel) -> bool:
+        if self.is_loaded(label):
+            return True
+        if self._load_attempted[label]:
+            return False
+        # Modelo no requerido aún sin cargar: disponible si existe su artefacto
+        spec = _model_spec(label)
+        if self._backend == "onnx":
+            return os.path.isfile(spec.onnx_path) or (
+                settings.onnx_auto_export and os.path.isfile(spec.weights_path)
+            )
+        return os.path.isfile(spec.weights_path)
+
     @property
     def person_model_loaded(self) -> bool:
-        if self._person_onnx_session is not None or self._person_model is not None:
-            return True
-        if self._person_load_attempted:
-            return False
-        return os.path.exists(settings.model_onnx_path_person) or os.path.exists(
-            settings.model_path_person
-        )
+        return self._model_available("person")
 
     @property
     def vehicle_model_loaded(self) -> bool:
-        if self._vehicle_onnx_session is not None or self._vehicle_model is not None:
-            return True
-        if self._vehicle_load_attempted:
-            return False
-        return os.path.exists(settings.model_onnx_path_vehicle) or os.path.exists(
-            settings.model_path_vehicle
-        )
+        return self._model_available("vehicle")
 
     @property
     def gpu_available(self) -> bool:
@@ -608,13 +631,18 @@ class FastReIDService:
         onnx_session: Optional[Any],
         label: str,
     ) -> torch.Tensor:
-        if onnx_session is not None:
+        # El backend lo fija INFERENCE_BACKEND: nunca se usa el otro aunque esté presente.
+        if self._backend == "onnx":
+            if onnx_session is None:
+                raise RuntimeError(f"Modelo {label} (onnx) no disponible — .onnx no cargado")
             input_name = onnx_session.get_inputs()[0].name
             ort_inputs = {input_name: batch_tensor.detach().cpu().numpy()}
             ort_outs = onnx_session.run(None, ort_inputs)
             raw_np = ort_outs[0]
             features = torch.from_numpy(np.asarray(raw_np, dtype=np.float32))
-        elif model is not None:
+        else:
+            if model is None:
+                raise RuntimeError(f"Modelo {label} (pytorch) no disponible — pesos no cargados")
             # El tensor ya viene normalizado con ImageNet mean/std; se omite
             # Baseline.preprocess_image para no normalizarlo dos veces.
             with torch.inference_mode():
@@ -625,8 +653,6 @@ class FastReIDService:
                     output = model(x)
             features = output["features"] if isinstance(output, dict) else output
             features = features.detach().cpu()
-        else:
-            raise RuntimeError(f"Modelo {label} no disponible — pesos no cargados")
 
         return F.normalize(features, p=2, dim=1)
 

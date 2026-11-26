@@ -24,11 +24,11 @@ WORKDIR /build
 # fast-reid no tiene setup.py/pyproject.toml: se importa via PYTHONPATH
 RUN git clone --depth=1 https://github.com/JDAI-CV/fast-reid.git /opt/fast-reid \
     && sed 's/faiss-gpu/faiss-cpu/g' /opt/fast-reid/docs/requirements.txt \
-       | pip install --no-cache-dir -r /dev/stdin
+       | pip install -r /dev/stdin
 
 # Instalar dependencias propias (sobreescriben versiones conflictivas de fast-reid)
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install -r requirements.txt
 
 # =============================================================================
 # Stage 2: runtime — imagen final mínima para producción
@@ -63,6 +63,7 @@ WORKDIR /app
 # Copiar código fuente
 COPY --chown=appuser:appgroup app/ ./app/
 COPY --chown=appuser:appgroup configs/ ./configs/
+COPY --chown=appuser:appgroup scripts/ ./scripts/
 
 # Crear directorios con permisos correctos
 RUN mkdir -p /app/weights /app/logs \
@@ -72,12 +73,15 @@ USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
+# Falla si /health no responde 200 (503 "degraded" o sin respuesta → unhealthy)
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
+    CMD python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)" || exit 1
 
+# 1 proceso por contenedor: se escala con réplicas detrás de Nginx (least_conn)
 CMD ["uvicorn", "app.main:app", \
      "--host", "0.0.0.0", \
      "--port", "8000", \
      "--workers", "1", \
      "--log-level", "warning", \
-     "--no-access-log"]
+     "--no-access-log", \
+     "--timeout-keep-alive", "30"]
