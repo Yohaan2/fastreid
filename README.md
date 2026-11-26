@@ -142,6 +142,14 @@ done
 `<out>.sha256` y deja en los metadatos del ONNX la etiqueta y el sha256 del `.pth` de origen, que el
 servicio verifica al arrancar.
 
+> **Pesos denormales.** El checkpoint de persona (msmt17 sbs R101-ibn) trae 7.8M de 42.5M pesos float32
+> denormales (`0 < |w| < finfo(float32).tiny`). Las convoluciones con denormales van por el camino lento
+> de la CPU: 244 ms/recorte frente a 21 ms con esos pesos en 0 (coseno 0.9999999 contra el original).
+> `session.set_denormal_as_zero` de ONNX Runtime no los cubre porque los pesos se preempaquetan. Por eso
+> el servicio pone en 0 los denormales del `.pth` siempre al cargarlo, y `export_onnx.py` además limpia
+> los que pueda generar el export. Con `STRICT_MODELS=true` un `.onnx` con pesos denormales no arranca.
+> **Tras actualizar el código hay que re-exportar los `.onnx`** (paso 2).
+
 ### 3. Levantar
 
 ```bash

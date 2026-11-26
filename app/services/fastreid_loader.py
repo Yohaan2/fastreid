@@ -12,6 +12,9 @@ Garantías (los embeddings se guardan en pgvector y se comparan entre sí):
   que no participa en el cálculo del embedding. Si el checkpoint trae
   `pixel_mean`/`pixel_std` (FastReID v0.1) se verifican contra la normalización
   del preprocesado: si difieren, error.
+- Los pesos denormales (0 < |w| < finfo.tiny) se ponen SIEMPRE en 0 al cargar
+  el .pth y se limpian también en el .onnx exportado: con denormales las
+  convoluciones van por el camino lento de la CPU (~10x más lentas).
 - El `.onnx` lleva en sus metadatos la etiqueta (person/vehicle), el sha256 del
   `.pth` de origen y la forma de entrada, para detectar en el arranque un ONNX
   cruzado o desactualizado.
@@ -122,6 +125,56 @@ _NORMALIZATION_KEYS = {
     "pixel_mean": [m * 255.0 for m in IMAGENET_MEAN],
     "pixel_std": [s * 255.0 for s in IMAGENET_STD],
 }
+
+
+# Denormal = exponente 0 y mantisa != 0, equivalente a 0 < |w| < finfo(dtype).tiny.
+# Se detecta POR BITS y no con comparaciones float: si el hilo tiene DAZ activo
+# (torch.set_flush_denormal(True), o ONNX Runtime con session.set_denormal_as_zero),
+# la CPU lee los denormales como 0 y `w != 0` daría False → no se limpiarían.
+_DENORMAL_BITS = {
+    torch.float32: (torch.int32, 0x7F800000, 0x007FFFFF),
+    torch.float64: (torch.int64, 0x7FF0000000000000, 0x000FFFFFFFFFFFFF),
+    torch.float16: (torch.int16, 0x7C00, 0x03FF),
+    torch.bfloat16: (torch.int16, 0x7F80, 0x007F),
+}
+
+
+def _torch_denormal_mask(value: torch.Tensor) -> torch.Tensor:
+    int_dtype, exp_mask, mant_mask = _DENORMAL_BITS[value.dtype]
+    bits = value.contiguous().view(int_dtype)
+    return ((bits & exp_mask) == 0) & ((bits & mant_mask) != 0)
+
+
+def _np_float32_denormal_mask(arr: np.ndarray) -> np.ndarray:
+    bits = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    return ((bits & 0x7F800000) == 0) & ((bits & 0x007FFFFF) != 0)
+
+
+def flush_denormal_weights(state_dict: dict) -> int:
+    """
+    Pone en 0.0 los valores denormales (0 < |w| < finfo(dtype).tiny) de cada tensor
+    de punto flotante del state_dict, in-place. Devuelve cuántos valores cambió.
+
+    Las convoluciones con pesos denormales van por el camino lento de la CPU
+    (msmt17 sbs R101-ibn: 7.8M de 42.5M pesos, 244 → 21 ms/recorte) y su aporte
+    al embedding es despreciable (coseno 0.9999999 contra el original).
+    """
+    flushed = 0
+    for key, value in state_dict.items():
+        if not torch.is_tensor(value) or not value.is_floating_point():
+            continue
+        mask = _torch_denormal_mask(value)
+        count = int(mask.sum())
+        if count:
+            state_dict[key] = value.masked_fill(mask, 0.0)
+            flushed += count
+    return flushed
+
+
+def _count_float_weights(state_dict: dict) -> int:
+    return sum(
+        v.numel() for v in state_dict.values() if torch.is_tensor(v) and v.is_floating_point()
+    )
 
 
 def _verify_checkpoint_normalization(state_dict: dict, label: str, weights_path: str) -> None:
@@ -245,6 +298,18 @@ def load_fastreid_model(
     # ignorarlos. Si difieren, los embeddings saldrían mal normalizados → error.
     _verify_checkpoint_normalization(state_dict, label, weights_path)
 
+    # SIEMPRE (no configurable): PyTorch y ONNX parten de los mismos pesos sin
+    # denormales y siguen siendo idénticos entre sí.
+    total_float = _count_float_weights(state_dict)
+    flushed = flush_denormal_weights(state_dict)
+    logger.info(
+        "denormal_weights_flushed",
+        label=label,
+        count=flushed,
+        percent=round(100.0 * flushed / total_float, 3) if total_float else 0.0,
+        total_float_weights=total_float,
+    )
+
     mismatched = sorted(
         f"{k}: checkpoint{tuple(state_dict[k].shape)} != modelo{tuple(model_state[k].shape)}"
         for k in state_dict
@@ -306,11 +371,67 @@ def create_onnx_session(onnx_path: str, cpu_threads: int) -> Any:
     sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sess_options.intra_op_num_threads = max(1, int(cpu_threads))
     sess_options.inter_op_num_threads = 1
+    # Flush-to-zero de activaciones. NO afecta a los pesos (ORT los preempaqueta):
+    # esos deben venir limpios del export (ver flush_onnx_denormal_initializers).
+    sess_options.add_session_config_entry("session.set_denormal_as_zero", "1")
     return ort.InferenceSession(
         onnx_path,
         sess_options=sess_options,
         providers=["CPUExecutionProvider"],
     )
+
+
+def _onnx_float_tensors(proto: Any):
+    """Initializers float32 del grafo y tensores float32 de nodos Constant (pesos plegados)."""
+    from onnx import TensorProto
+
+    for init in proto.graph.initializer:
+        if init.data_type == TensorProto.FLOAT:
+            yield init
+    for node in proto.graph.node:
+        if node.op_type == "Constant":
+            for attr in node.attribute:
+                if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT:
+                    yield attr.t
+
+
+def count_onnx_denormal_initializers(proto: Any) -> tuple[int, int]:
+    """(valores float32 denormales, total de valores float32) en los pesos del ONNX."""
+    from onnx import numpy_helper
+
+    denormal = total = 0
+    for tensor in _onnx_float_tensors(proto):
+        arr = numpy_helper.to_array(tensor)
+        total += arr.size
+        denormal += int(np.count_nonzero(_np_float32_denormal_mask(arr)))
+    return denormal, total
+
+
+def flush_onnx_denormal_initializers(onnx_path: str) -> tuple[int, int]:
+    """
+    Pone en 0.0 los pesos float32 denormales del ONNX y lo re-guarda (conserva
+    metadatos). El constant folding del export (p. ej. BN plegada en la conv)
+    puede generar denormales nuevos aunque el state_dict ya venga limpio.
+    Devuelve (valores limpiados, total de valores float32).
+    """
+    import onnx
+    from onnx import numpy_helper
+
+    proto = onnx.load(onnx_path)
+    flushed = total = 0
+    for tensor in _onnx_float_tensors(proto):
+        arr = numpy_helper.to_array(tensor)
+        total += arr.size
+        mask = _np_float32_denormal_mask(arr)
+        count = int(np.count_nonzero(mask))
+        if count:
+            clean = arr.copy()
+            clean[mask] = 0.0
+            tensor.CopyFrom(numpy_helper.from_array(clean, tensor.name))
+            flushed += count
+    if flushed:
+        onnx.save(proto, onnx_path)
+    return flushed, total
 
 
 def onnx_metadata(session: Any) -> dict[str, str]:
@@ -425,6 +546,17 @@ def verify_onnx_session(
     elif expected_sha != onnx_sha:
         problems.append(f"sha256 del ONNX {onnx_sha} != {onnx_path}.sha256 ({expected_sha})")
 
+    # Pesos denormales → convoluciones por el camino lento de la CPU (~10x).
+    # session.set_denormal_as_zero no los cubre: deben venir limpios del export.
+    import onnx
+
+    denormal, total_float = count_onnx_denormal_initializers(onnx.load(onnx_path))
+    if denormal:
+        problems.append(
+            f"ONNX con pesos denormales ({denormal} de {total_float}): "
+            "re-exportar con scripts/export_onnx.py"
+        )
+
     if problems:
         msg = f"[{label}] ONNX inválido {onnx_path}: " + "; ".join(problems)
         if strict:
@@ -440,6 +572,7 @@ def verify_onnx_session(
         backbone=meta.get("backbone"),
         depth=meta.get("depth"),
         input_shape=meta.get("input_shape"),
+        denormal_weights=denormal,
     )
     return meta
 

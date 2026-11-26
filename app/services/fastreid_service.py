@@ -36,6 +36,7 @@ from app.services.fastreid_loader import (
     check_parity,
     create_onnx_session,
     export_fastreid_onnx,
+    flush_onnx_denormal_initializers,
     load_fastreid_model,
     random_normalized_inputs,
     sha256_file,
@@ -119,6 +120,14 @@ class FastReIDService:
             except RuntimeError:
                 pass
             logger.info("pytorch_threads_optimized", num_threads=threads, num_interop_threads=1)
+
+        if self._backend == "pytorch":
+            # Flush-to-zero de activaciones denormales (los pesos ya se limpian al cargar)
+            if not torch.set_flush_denormal(True):
+                logger.warning(
+                    "flush_denormal_unsupported",
+                    hint="La CPU no soporta FTZ/DAZ (SSE3): activaciones denormales irán por el camino lento",
+                )
 
         self._models: dict[str, Optional[torch.nn.Module]] = {label: None for label in MODEL_LABELS}
         self._onnx_sessions: dict[str, Optional[Any]] = {label: None for label in MODEL_LABELS}
@@ -307,6 +316,8 @@ class FastReIDService:
         )
         try:
             export_fastreid_onnx(model, tmp_target, spec.height, spec.width, info)
+            flushed, _ = flush_onnx_denormal_initializers(tmp_target)
+            logger.info("onnx_denormal_initializers_flushed", label=spec.label, count=flushed)
             session = create_onnx_session(tmp_target, settings.cpu_threads)
             inputs = random_normalized_inputs(16, spec.height, spec.width)
             reports = check_parity(model, session, inputs, batch_sizes=(1, 8))

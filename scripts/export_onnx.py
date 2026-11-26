@@ -15,6 +15,8 @@ Pasos:
 2. Exporta con el mismo wrapper que usa el backend PyTorch (backbone + heads,
    entrada ya normalizada), eje batch dinámico y metadatos de trazabilidad
    (label, sha256 del .pth, forma de entrada).
+   Verifica que el ONNX no tenga pesos float32 denormales; si los hay (el
+   constant folding puede generarlos), los pone en 0 y lo re-guarda.
 3. Valida con 16 entradas aleatorias normalizadas en batch 1 y batch 8:
    coseno PyTorch vs ONNX >= 0.999 en TODAS. Si no, borra la salida y sale con 1.
 4. Escribe <out>.sha256 (formato sha256sum) y loguea tiempos por batch.
@@ -35,6 +37,7 @@ from pathlib import Path
 # Permite `python scripts/export_onnx.py` desde la raíz del repo sin PYTHONPATH
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import onnx  # noqa: E402
 import torch  # noqa: E402
 
 from app.core.logger import get_logger, setup_logging  # noqa: E402
@@ -43,8 +46,10 @@ from app.services.fastreid_loader import (  # noqa: E402
     PARITY_MIN_COSINE,
     ModelLoadError,
     check_parity,
+    count_onnx_denormal_initializers,
     create_onnx_session,
     export_fastreid_onnx,
+    flush_onnx_denormal_initializers,
     load_fastreid_model,
     random_normalized_inputs,
     sha256_file,
@@ -112,6 +117,21 @@ def main(argv: list[str] | None = None) -> int:
             export_s=round(time.perf_counter() - t0, 2),
         )
 
+        # El constant folding puede generar pesos denormales nuevos (BN plegada
+        # en la conv) aunque el state_dict ya venga limpio: dejarlos en 0.
+        flushed, total_float = flush_onnx_denormal_initializers(tmp_path)
+        remaining, _ = count_onnx_denormal_initializers(onnx.load(tmp_path))
+        logger.info(
+            "onnx_denormal_initializers_flushed",
+            label=args.label,
+            count=flushed,
+            total_float_weights=total_float,
+            remaining=remaining,
+        )
+        if remaining:
+            logger.error("onnx_denormal_flush_failed", label=args.label, remaining=remaining)
+            return 1
+
         session = create_onnx_session(tmp_path, args.threads)
         inputs = random_normalized_inputs(N_VALIDATION_INPUTS, height, width, seed=args.seed)
         reports = check_parity(model, session, inputs, batch_sizes=VALIDATION_BATCH_SIZES)
@@ -127,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
                 mean_cosine=round(r.mean_cosine, 7),
                 pytorch_ms_per_batch=round(r.pytorch_ms_per_batch, 1),
                 onnx_ms_per_batch=round(r.onnx_ms_per_batch, 1),
+                pytorch_ms_per_crop=round(r.pytorch_ms_per_batch / r.batch_size, 1),
+                onnx_ms_per_crop=round(r.onnx_ms_per_batch / r.batch_size, 1),
             )
 
         worst = min(r.min_cosine for r in reports)
